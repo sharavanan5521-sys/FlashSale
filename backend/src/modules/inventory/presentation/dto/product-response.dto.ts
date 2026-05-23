@@ -1,0 +1,6 @@
+export type ProductResponseDto = {
+  id: string;
+  name: string;
+  stock: number;
+  price: number;
+};

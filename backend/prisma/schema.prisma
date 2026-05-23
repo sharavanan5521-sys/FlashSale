@@ -1,0 +1,73 @@
+// -----------------------------------------------------------------------------
+// Why a relational database (PostgreSQL) for flash-sale reservations
+// -----------------------------------------------------------------------------
+// A flash sale creates a burst of concurrent "Reserve" clicks. If 100 users
+// hit reserve at the same moment for a product with only 10 units left, a
+// naive read-modify-write (read stock → check → decrement → write) in
+// application memory or a document store can oversell: every request may see
+// stock = 10 before any write lands, so all 100 succeed.
+//
+// A relational DB gives us ACID transactions and row-level locking so stock
+// changes are serialized correctly:
+//   - BEGIN … SELECT … FOR UPDATE on Product (or UPDATE … WHERE stock > 0)
+//   - insert InventoryReservation and decrement stock in the same transaction
+//   - COMMIT or ROLLBACK as a unit — no partial state
+//
+// CHECK constraints and unique indexes add a second line of defense at the
+// database layer. That combination is why we model Product + reservations
+// here instead of only caching counts in Redis without a durable source of truth.
+// -----------------------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// A flash-sale SKU with a fixed pool of units. `stock` is the number of units
+/// still available to reserve (decremented on reserve, restored when a hold expires).
+model Product {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  stock     Int
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  reservations InventoryReservation[]
+
+  @@map("products")
+}
+
+/// A temporary hold on one unit of a product. Created on reserve; expires after
+/// 10 minutes unless confirmed or cancelled. Expired holds should release stock.
+model InventoryReservation {
+  id        String             @id @default(uuid()) @db.Uuid
+  productId String             @map("product_id") @db.Uuid
+  product   Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  /// Opaque client identifier (user id, session id, etc.) for the prototype.
+  holderId  String             @map("holder_id")
+
+  status    ReservationStatus  @default(PENDING)
+  /// Set to now + 10 minutes when the reservation is created (application layer).
+  expiresAt DateTime           @map("expires_at")
+
+  createdAt DateTime           @default(now()) @map("created_at")
+  updatedAt DateTime           @updatedAt @map("updated_at")
+
+  @@index([productId, status])
+  @@index([expiresAt, status])
+  @@map("inventory_reservations")
+}
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  EXPIRED
+  CANCELLED
+
+  @@map("reservation_status")
+}
